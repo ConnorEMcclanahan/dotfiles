@@ -91,7 +91,10 @@ Pane {
             anchors.centerIn: form
             color: root.palette.window
             visible: config.HaveFormBackground == "true" ? true : false
-            opacity: config.PartialBlur == "true" ? 0.3 : 1
+            opacity: config.PartialBlur == "true" ? 0.35 : 1
+            radius: config.RoundCorners || 0
+            border.color: root.palette.highlight
+            border.width: 2
             z: 1
         }
 
