@@ -8,6 +8,12 @@ Personal dotfiles and UI design for **Fedora Atomic (Sway edition)** — a Catpp
 |---------|-------------|--------------|
 | ![Desktop](screenshots/desktop-wallpaper.png) | ![Lock](screenshots/lock-current.png) | ![Login](screenshots/login-current.png) |
 
+## Volume pill
+
+A bottom-centre OSD that raises on any sink or source change — the headphone roller, media keys, waybar, HDMI — in the same Catppuccin Mocha palette as the bar.
+
+![Volume pill](screenshots/volume-pill.png)
+
 ## What's inside
 
 ```
