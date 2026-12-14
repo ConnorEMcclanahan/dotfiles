@@ -1,0 +1,14 @@
+[Unit]
+Description=Volume pill (bottom centre) for any PipeWire sink
+Documentation=file:%h/.local/share/volume-osd/README.md
+After=pipewire.service wireplumber.service pipewire-pulse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/volume-osd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
