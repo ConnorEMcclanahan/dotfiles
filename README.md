@@ -22,10 +22,16 @@ Personal dotfiles and UI design for **Fedora Atomic (Sway edition)** — a Catpp
 │   ├── gtklock/
 │   │   └── style.css                 # lock screen design (Catppuccin Mocha, wallpaper bg)
 │   ├── fuzzel/fuzzel.ini             # app launcher
-│   └── waybar/                       # status bar (config + style)
+│   ├── waybar/                       # status bar (config + style)
+│   └── systemd/user/
+│       └── volume-osd.service        # starts the volume pill with the session
 ├── .local/bin/
 │   ├── screenshot-focused.sh         # Super+P → screenshot focused monitor
-│   └── game-sleep-inhibitor.sh       # inhibits sleep while games run
+│   ├── game-sleep-inhibitor.sh       # inhibits sleep while games run
+│   ├── volume-osd                    # bottom-centre volume pill (GTK layer-shell)
+│   └── volume-trace                  # every volume signal the machine can emit
+├── .local/share/
+│   └── volume-osd/README.md          # design notes for the volume pill
 ├── sddm/                             # customized Sugar login theme
 │   ├── apply-sddm.sh                 # installs theme + wallpaper + activation
 │   ├── theme/                        # Sugar 1.6 (Qt6-ported, Catppuccin-colored)
