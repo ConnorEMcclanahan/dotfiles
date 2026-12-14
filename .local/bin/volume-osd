@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+# volume-osd - bottom-centre volume pill for Sway + PipeWire.
+#
+# The Nothing Headphone (a) roller drives the PipeWire sink volume through AVRCP
+# absolute volume, and this desktop showed nothing when it did. This draws a
+# layer-shell pill in the waybar palette (Catppuccin Mocha) whenever the default
+# sink's volume or mute state changes - whatever changed it: the roller, waybar,
+# an app, or the keyboard.
+#
+# Usage
+#   volume-osd                 run the daemon (usually via systemd --user)
+#   volume-osd --preview 42    show the pill once at 42% and exit
+#   volume-osd --which         print the output/monitor the pill will use
+#   volume-osd --show          raise the pill now with the current level
+#
+# Env overrides
+#   VOLUME_OSD_MONITOR   monitor index to draw on (default: the focused output)
+#   VOLUME_OSD_HOLD_MS   time the pill stays after a change (default 900)
+#   VOLUME_OSD_FADE_MS   fade-out duration, 0 disables the fade (default 180)
+#   VOLUME_OSD_POLL_MS   sink poll interval, the safety net (default 400, 0 off)
+#
+# What raises it: any sink (speakers, HDMI, headset) or source (mic) level or
+# mute change, from any path - pulse events, the AVRCP transport signal, or the
+# poll diff. Per-app streams are off by default (VOLUME_OSD_APPS=1 turns them
+# on): a browser opening a tab must not raise a pill nobody asked for.
+#
+# A gain knob on powered analog speakers is not part of this: it never
+# reaches the computer, so nothing can show it. ~/.local/bin/volume-trace shows
+# what a wheel does and does not emit.
+import json
+import os
+import signal
+import subprocess
+import sys
+import warnings
+
+# GTK3 marks set_opacity deprecated (GTK4 dropped it); we use it for the fade
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gio, GLib, Gtk, Gdk, Pango  # noqa: E402
+from gi.repository import GtkLayerShell as LS  # noqa: E402
+
+try:
+    import cairo
+except ImportError:  # the gradient is cosmetic: fall back to a solid fill
+    cairo = None
+
+APP_ID = "volume-osd"
+HOLD_MS = int(os.environ.get("VOLUME_OSD_HOLD_MS", "900"))
+FADE_MS = int(os.environ.get("VOLUME_OSD_FADE_MS", "180"))
+POLL_MS = int(os.environ.get("VOLUME_OSD_POLL_MS", "400"))
+# Per-app streams are off by default: a browser opening a tab, a game starting or
+# WirePlumber restoring a stream all change a sink-input's volume, and that is not
+# a volume change the user made. Set VOLUME_OSD_APPS=1 to include them.
+WATCH_APPS = os.environ.get("VOLUME_OSD_APPS", "0").strip().lower() not in (
+    "", "0", "no", "off", "false")
+
+# Catppuccin Mocha, same values waybar uses on this machine
+BG = (0x11 / 255, 0x11 / 255, 0x1B / 255, 0.94)
+BORDER = (0x31 / 255, 0x32 / 255, 0x44 / 255, 1.0)
+TRACK = (0x31 / 255, 0x32 / 255, 0x44 / 255, 1.0)
+FILL_A = (0x89 / 255, 0xB4 / 255, 0xFA / 255, 1.0)
+FILL_B = (0xB4 / 255, 0xBE / 255, 0xFE / 255, 1.0)
+
+CSS = b"""
+window { background-color: transparent; }
+.osd {
+    background-color: rgba(17, 17, 27, 0.94);
+    border: 1.5px solid rgba(49, 50, 68, 1);
+    border-radius: 22px;
+    padding: 14px 20px 15px 20px;
+}
+.osd image { color: #89b4fa; }
+.osd label.percent {
+    color: #cdd6f4;
+    font-family: 'Noto Sans Mono', monospace;
+    font-size: 21px;
+    font-weight: 600;
+}
+.osd label.muted {
+    color: #f38ba8;
+    font-family: 'Noto Sans Mono', monospace;
+    font-size: 17px;
+    font-weight: 600;
+}
+.osd label.caption {
+    color: #6c7086;
+    font-family: 'Noto Sans Mono', monospace;
+    font-size: 11px;
+}
+"""
+
+
+def run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return ""
+
+
+LAST_BT = [0.0]  # monotonic time of the last AVRCP transport update
+
+
+def bt_recent(window=0.45):
+    """True just after a transport update, when the sink value is stale."""
+    return (GLib.get_monotonic_time() / 1e6 - LAST_BT[0]) < window
+
+
+CACHE = {}
+SINK_TTL = 2.0
+
+
+def nodes(kind, force=False):
+    """`pactl -f json list <kind>`, cached: one spawn per 2s per node type."""
+    now = GLib.get_monotonic_time() / 1e6
+    entry = CACHE.setdefault(kind, {"at": -1.0, "data": []})
+    if not force and entry["data"] and now - entry["at"] < SINK_TTL:
+        return entry["data"]
+    raw = run(["pactl", "-f", "json", "list", kind])
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return entry["data"]
+    if isinstance(data, list):
+        entry["data"] = data
+        entry["at"] = now
+    return entry["data"]
+
+
+def sinks(force=False):
+    return nodes("sinks", force=force)
+
+
+def channel_volume(node):
+    """Mean channel volume of a sink / sink-input / source, clamped 0..1.5."""
+    pcts = []
+    for ch in (node.get("volume") or {}).values():
+        try:
+            pcts.append(float(str(ch.get("value_percent", "0%")).rstrip("%")))
+        except (TypeError, ValueError):
+            pass
+    vol = (sum(pcts) / len(pcts) / 100.0) if pcts else 0.0
+    return max(0.0, min(1.5, vol))
+
+
+def read_node(kind, index, force=False):
+    """(volume, muted, caption) for a sink / sink-input / source, else None.
+
+    Any node, not just the default sink: the roller changes the headset sink's
+    volume, the keyboard and waybar change whatever is default, an app's own
+    slider changes a sink-input, the mic keys change a source. All of it should
+    raise the pill, and the caption says which device moved.
+    """
+    for node in nodes(kind, force=force):
+        if node.get("index") != index:
+            continue
+        vol = channel_volume(node)
+        muted = bool(node.get("mute"))
+        props = node.get("properties") or {}
+        desc = node.get("description") or node.get("name") or ""
+        if kind == "sink-inputs":
+            desc = props.get("application.name") or props.get("media.name") or desc
+        elif kind == "sources":
+            # A monitor source is a loopback of a sink: it is not a microphone,
+            # and it mirrors every speaker change, which used to raise a second
+            # pill ("Mic: Monitor of ...") for one knob turn.
+            if props.get("device.class") == "monitor" or node.get("monitor_source"):
+                return None
+            if desc:
+                desc = "Mic: " + desc
+        return vol, muted, desc
+    return None
+
+
+def read_sink(index, force=False):
+    """(volume 0..1, muted, description) for sink <index>, or None if it is gone."""
+    return read_node("sinks", index, force=force)
+
+
+def icon_for(vol, muted):
+    if muted or vol <= 0.005:
+        return "audio-volume-muted-symbolic"
+    if vol < 0.34:
+        return "audio-volume-low-symbolic"
+    if vol < 0.67:
+        return "audio-volume-medium-symbolic"
+    return "audio-volume-high-symbolic"
+
+
+def rounded_path(cr, x, y, w, h, r):
+    r = max(0.0, min(r, h / 2, w / 2))
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -1.5707963267948966, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, 1.5707963267948966)
+    cr.arc(x + r, y + h - r, r, 1.5707963267948966, 3.141592653589793)
+    cr.arc(x + r, y + r, r, 3.141592653589793, 4.71238898038469)
+    cr.close_path()
+
+
+class Meter(Gtk.DrawingArea):
+    """Rounded track with a gradient fill, drawn straight onto the cairo context."""
+
+    def __init__(self, width=360, height=7):
+        super().__init__()
+        self.set_size_request(width, height)
+        self.value = 0.0
+        self.muted = False
+        self.connect("draw", self._draw)
+
+    def set_state(self, value, muted):
+        self.value = max(0.0, min(1.0, value))
+        self.muted = muted
+        self.queue_draw()
+
+    def _draw(self, _widget, cr):
+        w = self.get_allocated_width()
+        h = self.get_allocated_height()
+        r = h / 2.0
+
+        cr.set_source_rgba(*TRACK)
+        rounded_path(cr, 0, 0, w, h, r)
+        cr.fill()
+
+        frac = 0.0 if self.muted else self.value
+        if frac <= 0.001:
+            return False
+        fw = max(h, w * frac)
+        if cairo is not None:
+            grad = cairo.LinearGradient(0, 0, max(fw, 1), 0)
+            grad.add_color_stop_rgba(0.0, *FILL_A)
+            grad.add_color_stop_rgba(1.0, *FILL_B)
+            cr.set_source(grad)
+        else:
+            cr.set_source_rgba(*FILL_A)
+        rounded_path(cr, 0, 0, fw, h, r)
+        cr.fill()
+        return False
+
+
+def default_sink_index(force=False):
+    name = run(["pactl", "get-default-sink"]).strip()
+    for s in sinks(force=force):
+        if s.get("name") == name:
+            return s.get("index")
+    return None
+
+
+def pick_monitor(display):
+    """The output sway reports as focused, else the first monitor."""
+    forced = os.environ.get("VOLUME_OSD_MONITOR")
+    if forced is not None:
+        try:
+            return display.get_monitor(int(forced))
+        except Exception:
+            pass
+    try:
+        outs = json.loads(run(["swaymsg", "-t", "get_outputs", "-r"]))
+    except Exception:
+        return display.get_monitor(0)
+    for o in outs:
+        if not o.get("focused"):
+            continue
+        rect = o.get("rect") or {}
+        mode = o.get("current_mode") or {}
+        want = (mode.get("width"), mode.get("height"))
+        n = display.get_n_monitors()
+        for m in range(n):
+            g = display.get_monitor(m).get_geometry()
+            if (g.width, g.height) == want and g.x == rect.get("x"):
+                return display.get_monitor(m)
+        for m in range(n):
+            g = display.get_monitor(m).get_geometry()
+            if (g.width, g.height) == want:
+                return display.get_monitor(m)
+        break
+    return display.get_monitor(0)
+
+
+class Osd:
+    """A bottom-centre pill on the overlay layer, shown on demand."""
+
+    def __init__(self):
+        self.hold_ms = HOLD_MS
+        self.fade_ms = FADE_MS
+        self._hold_id = 0
+        self._fade_id = 0
+        self._fade_step = 0
+        self._fade_steps = 1
+        self.visible = False
+
+        self.win = Gtk.Window()
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_skip_taskbar_hint(True)
+        self.win.set_skip_pager_hint(True)
+        self.win.set_app_paintable(True)
+
+        LS.init_for_window(self.win)
+        LS.set_namespace(self.win, APP_ID)
+        LS.set_layer(self.win, LS.Layer.OVERLAY)
+        # anchoring only to the bottom edge centres the surface horizontally
+        LS.set_anchor(self.win, LS.Edge.BOTTOM, True)
+        LS.set_margin(self.win, LS.Edge.BOTTOM, 64)
+        LS.set_exclusive_zone(self.win, -1)
+        LS.set_keyboard_mode(self.win, LS.KeyboardMode.NONE)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("osd")
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.icon = Gtk.Image.new_from_icon_name("audio-volume-high-symbolic", Gtk.IconSize.DND)
+        self.icon.set_pixel_size(26)
+        row.pack_start(self.icon, False, False, 0)
+        self.label = Gtk.Label(label="0%")
+        self.label.get_style_context().add_class("percent")
+        self.label.set_xalign(1.0)
+        row.pack_start(self.label, True, True, 0)
+        card.pack_start(row, False, False, 0)
+
+        self.meter = Meter()
+        card.pack_start(self.meter, False, False, 0)
+
+        self.caption = Gtk.Label(label="")
+        self.caption.get_style_context().add_class("caption")
+        self.caption.set_xalign(0.0)
+        self.caption.set_ellipsize(Pango.EllipsizeMode.END)
+        # fixed character width, matched to the bar, so a longer device name
+        # ellipsizes instead of widening the pill
+        self.caption.set_width_chars(46)
+        card.pack_start(self.caption, False, False, 0)
+
+        self.win.add(card)
+        self.win.connect("destroy", Gtk.main_quit)
+
+    # ------------------------------------------------------------------ show --
+    def update(self, vol, muted, desc):
+        self.meter.set_state(0.0 if muted else vol, muted)
+        ctx = self.label.get_style_context()
+        if muted:
+            self.label.set_text("Muted")
+            ctx.remove_class("percent")
+            ctx.add_class("muted")
+        else:
+            self.label.set_text("%d%%" % int(round(vol * 100)))
+            ctx.remove_class("muted")
+            ctx.add_class("percent")
+        self.icon.set_from_icon_name(icon_for(vol, muted), Gtk.IconSize.DND)
+        self.caption.set_text(desc or "")
+        self.caption.set_visible(bool(desc))
+        self._show()
+
+    def _show(self):
+        if self._fade_id:
+            GLib.source_remove(self._fade_id)
+            self._fade_id = 0
+        if self._hold_id:
+            GLib.source_remove(self._hold_id)
+            self._hold_id = 0
+        mon = pick_monitor(self.win.get_display())
+        if mon is not None:
+            LS.set_monitor(self.win, mon)
+        self.win.set_opacity(1.0)
+        if not self.visible:
+            self.win.show_all()
+            self.win.present()
+            self.visible = True
+        self._hold_id = GLib.timeout_add(self.hold_ms, self._begin_fade)
+
+    def _begin_fade(self):
+        self._hold_id = 0
+        if self.fade_ms <= 0:
+            self.win.hide()
+            self.visible = False
+            return False
+        self._fade_step = 0
+        self._fade_steps = max(1, self.fade_ms // 16)
+        self._fade_id = GLib.timeout_add(16, self._fade_tick)
+        return False
+
+    def _fade_tick(self):
+        self._fade_step += 1
+        frac = 1.0 - (self._fade_step / self._fade_steps)
+        if frac <= 0.0:
+            self._fade_id = 0
+            self.win.set_opacity(1.0)
+            self.win.hide()
+            self.visible = False
+            return False
+        self.win.set_opacity(frac)
+        return True
+
+
+class Router:
+    """One throttled render path for every source (pulse, AVRCP, poll).
+
+    A single notch of the roller produces several events: the AVRCP level, then
+    PipeWire's write-back echo of it, then (about 300ms later) a sink event with
+    a rounded copy. Rendering each of those in order is what made fast scrolling
+    look confused, so events are coalesced and one render happens per ~90ms.
+    """
+
+    def __init__(self, osd):
+        self.osd = osd
+        self.pending = None
+        self.timer = 0
+        self.last_vol = -1.0
+        self.last_state = None
+        self.last_render = 0.0
+
+    def submit(self, vol, muted, desc, force=False):
+        # Two sources can report the same change (a pulse event and the poll
+        # diff). There is one render path, so a state that is already on screen
+        # is not flashed a second time.
+        state = (round(vol, 3), muted, desc)
+        now = GLib.get_monotonic_time() / 1e6
+        # 1.5 s covers hold (900 ms) + fade (180 ms) + a late AVRCP write-back,
+        # so one physical notch can never flash the same number twice.
+        if not force and state == self.last_state and now - self.last_render < 1.5:
+            return
+        self.pending = (vol, muted, desc)
+        if not self.timer:
+            self.timer = GLib.timeout_add(30, self._tick)
+
+    def _tick(self):
+        if self.pending is None:
+            self.timer = 0
+            return False
+        now = GLib.get_monotonic_time() / 1e6
+        if now - self.last_render < 0.07:
+            return True  # keep coalescing, the latest value wins
+        vol, muted, desc = self.pending
+        self.pending = None
+        self.timer = 0
+        # A repeat of the same level right after a render is PipeWire echoing the
+        # transport value back. A small *real* step is not an echo: waybar scrolls
+        # in 1% steps by default, and swallowing those meant no pill at all.
+        if abs(vol - self.last_vol) < 0.005 and now - self.last_render < 0.12:
+            return False
+        self.last_vol = vol
+        self.last_state = (round(vol, 3), muted, desc)
+        self.last_render = now
+        print("volume %.0f%%%s %s" % (vol * 100, " muted" if muted else "", desc), file=sys.stderr)
+        self.osd.update(vol, muted, desc)
+        return False
+
+
+class Watcher:
+    """pactl subscribe -> pill, for every sink and source (per app opt-in)."""
+
+    def __init__(self, router):
+        self.router = router
+        self.pending = None
+        self.timer = 0
+        self.seen = {}
+        try:
+            self.proc = subprocess.Popen(
+                ["pactl", "subscribe"], stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        except OSError as exc:
+            # systemd retries; keep the journal readable
+            print("volume-osd: cannot run pactl subscribe: %s" % exc, file=sys.stderr)
+            raise SystemExit(1)
+        GLib.io_add_watch(self.proc.stdout, GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP, self._on_readable)
+
+    NODE_KINDS = (("sink-input", "sink", "source") if WATCH_APPS
+                  else ("sink", "source"))
+
+    def _on_readable(self, stream, _cond):
+        line = stream.readline()
+        if not line:
+            return False
+        for kind in self.NODE_KINDS:
+            if " on %s #" % kind not in line:
+                continue
+            idx = line.rsplit("#", 1)[1].strip()
+            if not idx.isdigit():
+                return True
+            self.pending = (kind + "s", int(idx))
+            if not self.timer:
+                self.timer = GLib.timeout_add(45, self._fire)
+            return True
+        return True
+
+    def _fire(self):
+        self.timer = 0
+        if self.pending is None:
+            return False
+        kind, index = self.pending
+        self.pending = None
+        if kind == "sinks" and bt_recent():
+            # the transport already told us; this sink value is still catching up
+            return False
+        state = read_node(kind, index, force=True)
+        if state is None:
+            return False
+        key = (round(state[0], 4), state[1], state[2])
+        if self.seen.get((kind, index)) == key:
+            # the node emitted an event but the level did not move: audio just
+            # started, the device woke up, a route changed... not a level change
+            return False
+        self.seen[(kind, index)] = key
+        self.router.submit(*state)
+        return False
+
+
+class Poller:
+    """Sink diff on a timer: the safety net under the event stream.
+
+    A few level changes never reach `pactl subscribe` - an AVRCP write-back that
+    lands late, a USB DAC's own knob, an app writing through a stale connection.
+    So the whole sink list is compared against the last snapshot every POLL_MS.
+    Events keep the pill instant; this only catches what they miss. Devices
+    appearing or disappearing are not level changes, so they stay silent.
+    """
+
+    def __init__(self, router):
+        self.router = router
+        self.seen = {}
+        self.primed = False
+        if POLL_MS > 0:
+            GLib.timeout_add(POLL_MS, self._tick)
+
+    def _snapshot(self):
+        snap = {}
+        for s in nodes("sinks", force=True):
+            desc = s.get("description") or s.get("name") or ""
+            snap[s.get("index")] = (round(channel_volume(s), 4),
+                                    bool(s.get("mute")), desc)
+        return snap
+
+    def _tick(self):
+        if bt_recent():
+            return True  # the transport value is authoritative for a moment
+        snap = self._snapshot()
+        if not snap:
+            return True
+        if not self.primed:
+            self.primed = True
+            self.seen = snap
+            return True
+        for index, key in snap.items():
+            if self.seen.get(index) == key:
+                continue
+            first = index not in self.seen
+            self.seen[index] = key
+            if first:
+                continue  # a device appeared: not a level change
+            self.router.submit(*key)
+        for index in [i for i in self.seen if i not in snap]:
+            del self.seen[index]
+        return True
+
+
+class BluezWatcher:
+    """AVRCP absolute volume, straight from the transport.
+
+    The headset wheel changes org.bluez.MediaTransport1.Volume (0-127). PipeWire
+    copies that into the sink without notifying pulse subscribers, so
+    `pactl subscribe` never fires for it - but the transport's PropertiesChanged
+    signal does, and reading it needs no privileges.
+    """
+
+    def __init__(self, router):
+        self.router = router
+        self.pending = None
+        self.timer = 0
+        self.seen = {}
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error as exc:
+            print("volume-osd: no system bus (%s), bluetooth volume disabled" % exc,
+                  file=sys.stderr)
+            self.bus = None
+            return
+        self.bus.signal_subscribe(
+            "org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            None, None, Gio.DBusSignalFlags.NONE, self._on_signal)
+
+    def _on_signal(self, _conn, _sender, path, _iface, _member, params):
+        if "/dev_" not in path:
+            return
+        iface, changed, _invalidated = params.unpack()
+        if iface != "org.bluez.MediaTransport1" or "Volume" not in changed:
+            return
+        try:
+            level = int(changed["Volume"])
+        except (TypeError, ValueError):
+            return
+        LAST_BT[0] = GLib.get_monotonic_time() / 1e6
+        self.pending = (max(0.0, min(1.0, level / 127.0)), path.rsplit("/", 1)[0])
+        if not self.timer:
+            self.timer = GLib.timeout_add(40, self._fire)
+
+    def _fire(self):
+        self.timer = 0
+        if self.pending is None:
+            return False
+        vol, device_path = self.pending
+        self.pending = None
+        key = round(vol, 4)
+        if self.seen.get(device_path) == key:
+            return False  # same level again (PipeWire echoing it back)
+        self.seen[device_path] = key
+        desc, muted = "", False
+        for s in sinks():
+            props = s.get("properties") or {}
+            if props.get("api.bluez5.path") == device_path:
+                desc = s.get("description") or ""
+                muted = bool(s.get("mute"))
+                break
+        self.router.submit(vol, muted, desc)
+        return False
+
+
+def main(argv):
+    if "--show" in argv:
+        # Ask the running daemon to raise the pill: a second GTK instance would
+        # draw a second surface on top of the first one.
+        pid = run(["systemctl", "--user", "show", "volume-osd",
+                   "-p", "MainPID", "--value"]).strip()
+        if not pid.isdigit() or int(pid) <= 0:
+            print("volume-osd: the daemon is not running", file=sys.stderr)
+            return 1
+        os.kill(int(pid), signal.SIGUSR1)
+        return 0
+
+    Gtk.init(argv)
+    settings = Gtk.Settings.get_default()
+    if settings is not None:
+        settings.set_property("gtk-application-prefer-dark-theme", True)
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    if "--which" in argv:
+        display = Gdk.Display.get_default()
+        for i in range(display.get_n_monitors()):
+            g = display.get_monitor(i).get_geometry()
+            print("[%d] %s %dx%d+%d+%d" % (i, display.get_monitor(i).get_model(), g.width, g.height, g.x, g.y))
+        mon = pick_monitor(display)
+        print("picked: %s" % (mon.get_model() if mon else "none"))
+        return 0
+
+    osd = Osd()
+    if "--preview" in argv:
+        i = argv.index("--preview")
+        vol = 0.5
+        if len(argv) > i + 1:
+            try:
+                vol = float(argv[i + 1]) / 100.0
+            except ValueError:
+                pass
+        idx = default_sink_index()
+        state = read_sink(idx) if idx is not None else None
+        desc = state[2] if state else ""
+        osd.hold_ms = int(os.environ.get("VOLUME_OSD_PREVIEW_MS", "5000"))
+        osd.update(max(0.0, min(1.5, vol)), False, desc)
+        Gtk.main()
+        return 0
+
+    router = Router(osd)
+    watcher = Watcher(router)  # noqa: F841  (kept alive by the main loop)
+    poller = Poller(router)  # noqa: F841
+    bluez = BluezWatcher(router)  # noqa: F841
+
+    def show_now(*_args):
+        """SIGUSR1: raise the pill with the current level, changed or not."""
+        state = read_node("sinks", default_sink_index(force=True), force=True)
+        if state is not None:
+            router.submit(*state, force=True)
+        return True
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, show_now)
+    print("volume-osd: pulse events + AVRCP transport + %d ms poll" % POLL_MS,
+          file=sys.stderr)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

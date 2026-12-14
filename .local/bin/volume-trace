@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# volume-trace - show every signal a volume wheel could possibly raise.
+#
+# Use it when a wheel does not bring up the pill: run this, turn the wheel a
+# couple of notches, and watch. Anything the computer can see appears here.
+#
+#   P  pulse event   a sink / sink-input / source level or mute change
+#   A  ALSA control  a hardware mixer value (USB DAC, HDA codec)
+#
+# If scrolling prints nothing at all, the wheel is not connected to the
+# computer. A gain knob on powered analog speakers is exactly that: it moves the
+# amplifier inside the speaker, not the sound card, so no software can follow
+# it - set that knob once and use software volume (keyboard wheel/knob, media
+# keys, or the waybar speaker icon) if you want the pill.
+#
+# Usage: volume-trace [seconds]      (default 15)
+set -uo pipefail
+
+secs="${1:-15}"
+case "$secs" in ''|*[!0-9]*)
+    printf 'usage: volume-trace [seconds]\n' >&2
+    exit 2
+    ;;
+esac
+
+tmp="$(mktemp -d)"
+pids=()
+stop() {
+    for pid in "${pids[@]:-}"; do [ -n "$pid" ] && kill "$pid" 2>/dev/null; done
+}
+cleanup() { stop; rm -rf "$tmp"; }
+trap cleanup EXIT INT TERM
+
+printf 'volume-trace: listening for %ss - turn the wheel now\n' "$secs"
+printf '  P = pulse event (sink / sink-input / source)   A = ALSA mixer change\n'
+printf '  (client connect/disconnect noise hidden; the pill logs to\n'
+printf '   journalctl --user -u volume-osd -f)\n\n'
+
+# timeout guarantees the writers die even if the readers are killed first
+timeout "$((secs + 3))" stdbuf -oL pactl subscribe 2>/dev/null |
+    while IFS= read -r line; do
+        # every `pactl` (including the pill's own poll) connects and disconnects,
+        # so client/server churn would drown the one thing we care about
+        case "$line" in *" on client #"*|*" on server"*) continue ;; esac
+        printf '%s P %s\n' "$(date +%H:%M:%S.%3N)" "$line"
+    done >"$tmp/pulse" &
+pids+=("$!")
+timeout "$((secs + 3))" stdbuf -oL alsactl monitor 2>/dev/null |
+    while IFS= read -r line; do printf '%s A %s\n' "$(date +%H:%M:%S.%3N)" "$line"; done >"$tmp/alsa" &
+pids+=("$!")
+
+sleep "$secs"
+stop
+sleep 0.2
+
+count=$(cat "$tmp/pulse" "$tmp/alsa" 2>/dev/null | wc -l)
+if [ "$count" -gt 0 ]; then
+    sort "$tmp/pulse" "$tmp/alsa" 2>/dev/null | sed 's/^/  /'
+fi
+printf '\n%s event(s) in %ss. ' "$count" "$secs"
+if [ "$count" -eq 0 ]; then
+    printf 'Nothing seen: that wheel is not wired to the computer at all.\n'
+else
+    printf 'Everything the pill can react to is listed above.\n'
+fi
